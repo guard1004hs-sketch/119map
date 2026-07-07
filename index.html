@@ -148,7 +148,7 @@ button{font-family:inherit;cursor:pointer;border:none;background:none;color:inhe
   100%{opacity:0;transform:scale(1.55);}
 }
 
-.arrow-wrap{width:78px;height:78px;transition:transform .22s cubic-bezier(.22,1,.36,1);}
+.arrow-wrap{width:78px;height:78px;transition:none;} /* JS에서 직접 보간하므로 CSS transition 제거 */
 .arrow-wrap svg{width:100%;height:100%;filter:drop-shadow(0 0 10px rgba(255,214,0,.6));}
 
 .hud-info{text-align:center;padding:8px 18px;border-radius:14px;background:var(--glass);border:1px solid var(--line);backdrop-filter:blur(12px);}
@@ -568,16 +568,28 @@ const DESTINATIONS = [
 ];
 
 /* 동작 파라미터 */
-const ACCURACY_WARN = 20;       // m — 이 이상이면 정확도 경고 표시 (기존 30 → 20)
-const GPS_IGNORE = 60;          // m — 이 이상이면 GPS 업데이트 자체 무시 (추가)
-const HEADING_SMOOTH = 0.045;   // ▼ 민감도 절반으로 감소 (기존 0.09 → 0.045)
-const POS_SMOOTH = 0.15;        // 위치 EMA 계수 (기존 0.25 → 0.15, 급격한 GPS 점프 억제)
-const PROXIMITY_M = 15;         // 근접: 캐릭터 2배 + 펄스 + 실선 (기존 50 → 15)
-const ARRIVAL_M = 8;            // 도착: 알림 모달 (기존 15 → 8, PROXIMITY보다 작아야 함)
+const ACCURACY_WARN = 20;       // m — 이 이상이면 정확도 경고 표시
+const GPS_IGNORE = 60;          // m — 이 이상이면 GPS 업데이트 자체 무시
+const POS_SMOOTH = 0.15;        // 위치 EMA 계수 (GPS 점프 억제)
+const PROXIMITY_M = 15;         // 근접: 캐릭터 2배 + 펄스 + 실선
+const ARRIVAL_M = 8;            // 도착: 알림 모달 (PROXIMITY보다 작아야 함)
 const VIEW_ANGLE = 30;          // 시야각 ±30° — 이 안에 들어와야 캐릭터 표시
 const VIEW_HYSTERESIS = 5;      // 시야 안/밖 깜빡임 방지 마진
-const COMPASS_THROTTLE_MS = 80; // ▼ 나침반 이벤트 스로틀 (80ms = 초당 최대 12회) — 마구 돌기 방지
-const HEADING_JUMP_DEG = 25;    // ▼ 이 이상 갑자기 바뀌면 jump 카운터 증가 (노이즈 차단)
+const COMPASS_THROTTLE_MS = 50; // 나침반 이벤트 스로틀 (50ms = 초당 최대 20회)
+// ── 적응형 나침반 파라미터 ──────────────────────────────────────────────────
+// 안정(분산 작음): alpha_fast 사용 → 빠른 반응
+// 불안정(분산 큼): alpha_slow 사용 → 떨림 억제
+// 빠른 의도적 회전(큰 변화가 연속): alpha_turn 사용 → 즉각 추종
+const HEADING_ALPHA_FAST  = 0.18; // 안정 구간 EMA 계수 (반응성)
+const HEADING_ALPHA_SLOW  = 0.05; // 불안정 구간 EMA 계수 (안정성)
+const HEADING_ALPHA_TURN  = 0.35; // 의도적 회전 감지 시 계수 (빠른 추종)
+const HEADING_BUF_SIZE    = 6;    // 분산 계산용 링 버퍼 크기
+const HEADING_VAR_THRESH  = 80;   // 분산 임계값: 이 이상이면 "불안정" 판정
+const HEADING_TURN_DEG    = 40;   // 이 이상 연속 변화 → 의도적 회전으로 판단
+const HEADING_TURN_COUNT  = 3;    // 의도적 회전 판정 최소 연속 횟수
+// ── 화살표 표시 보간 파라미터 ────────────────────────────────────────────────
+const ARROW_LERP_FAST     = 0.20; // 안정 구간 화살표 보간 속도
+const ARROW_LERP_SLOW     = 0.10; // 불안정 구간 화살표 보간 속도
 
 /* 지도 크기 (확대/드래그 transform 기준) */
 const MAP_W = 1622;
@@ -730,8 +742,16 @@ function setStatusText(t){ $('#status-text').textContent=t; }
 // → Android에서 onOrient가 2번씩 호출되는 이중 리스너 문제 방지
 let compassAbsoluteActive = false;
 let _lastOrientTime = 0;          // 스로틀용 타임스탬프
-let _headingJumpCount = 0;        // 급격한 각도 변화 연속 횟수
-let _lastRawHeading = null;       // 이전 원시 heading (jump 감지용)
+
+// ── 적응형 나침반 필터 상태 ────────────────────────────────────────────────
+let _hBuf = [];                   // 링 버퍼: 최근 N개 raw heading 보관
+let _hBufIdx = 0;                 // 링 버퍼 쓰기 인덱스
+let _lastRawHeading = null;       // 직전 raw heading (각도 차이 계산용)
+let _turnStreak = 0;              // 의도적 회전 연속 카운터
+
+// ── 화살표 표시 보간 상태 (JS 직접 보간) ─────────────────────────────────
+let _arrowDisplayAngle = null;    // 화면에 실제로 표시 중인 화살표 각도
+let _arrowIsUnstable = false;     // 현재 불안정 구간 여부 (보간 속도 전환용)
 
 async function startCompass(){
   if(typeof DeviceOrientationEvent!=='undefined' && typeof DeviceOrientationEvent.requestPermission==='function'){
@@ -746,6 +766,16 @@ function getScreenOrientAngle(){
   if(screen.orientation && screen.orientation.angle != null) return screen.orientation.angle;
   if(typeof window.orientation === 'number') return window.orientation;
   return 0;
+}
+
+// ── 헬퍼: 링 버퍼 내 각도 분산 계산 ─────────────────────────────────────
+// 각도는 원형(0~360) 공간이므로 단순 분산 대신 평균 벡터 기반 원형 분산 사용
+function circularVariance(buf){
+  if(buf.length < 2) return 0;
+  let sx=0, sy=0;
+  for(const a of buf){ sx+=Math.cos(toRad(a)); sy+=Math.sin(toRad(a)); }
+  const R = Math.sqrt(sx*sx+sy*sy)/buf.length; // 평균 벡터 길이 (0=완전 분산, 1=완전 집중)
+  return (1-R)*10000; // 0~10000 범위로 스케일 (HEADING_VAR_THRESH와 비교 용이)
 }
 
 function onOrient(e){
@@ -769,56 +799,71 @@ function onOrient(e){
     h = e.webkitCompassHeading;
 
     // 화면 방향 보정: 카메라 시선은 기기 뒷면 방향
-    // portrait(0): 보정 없음
-    // landscapeLeft(90, 홈버튼 오른쪽): 카메라가 오른쪽 → h + 90
-    // landscapeRight(270/-90, 홈버튼 왼쪽): 카메라가 왼쪽 → h - 90
-    // upsideDown(180): h + 180
     const orient = getScreenOrientAngle();
-    if(orient === 90)                  h = normDeg(h + 90);
+    if(orient === 90)                       h = normDeg(h + 90);
     else if(orient === -90 || orient === 270) h = normDeg(h - 90);
-    else if(orient === 180)            h = normDeg(h + 180);
+    else if(orient === 180)                 h = normDeg(h + 180);
 
   } else if(e.absolute && typeof e.alpha === 'number'){
     // ── Android: deviceorientationabsolute ──────────────────────────────────
-    // e.alpha = Z축 반시계 방향 회전 (북쪽=0에서 시계방향이 양수)
-    // 북쪽 heading = 360 - alpha
     h = normDeg(360 - e.alpha);
 
     // 화면 방향 보정
     const orient = getScreenOrientAngle();
-    if(orient === 90)                  h = normDeg(h + 90);
+    if(orient === 90)                       h = normDeg(h + 90);
     else if(orient === -90 || orient === 270) h = normDeg(h - 90);
-    else if(orient === 180)            h = normDeg(h + 180);
+    else if(orient === 180)                 h = normDeg(h + 180);
 
   } else {
-    // ── non-absolute fallback ────────────────────────────────────────────────
-    // 상대값이라 절대 방위 계산 불가 → heading 갱신 안 함
+    // ── non-absolute fallback: 절대 방위 불가 ───────────────────────────────
     if(!compassAbsoluteActive) setStatusText('나침반 보정 중… 기기를 8자로 움직여주세요');
     return;
   }
 
   if(h == null || isNaN(h)) return;
 
-  // ── 급격한 각도 점프 감지 (노이즈/센서 오류 차단) ──────────────────────────
-  // HEADING_JUMP_DEG 이상 갑자기 바뀌면 연속 3번까지는 EMA alpha를 더 작게 적용
-  // (센서가 갑자기 반대 방향을 가리키는 글리치 완화)
-  let alpha = HEADING_SMOOTH;
-  if(_lastRawHeading !== null){
-    const rawDiff = Math.abs(((h - _lastRawHeading + 540) % 360) - 180);
-    if(rawDiff > HEADING_JUMP_DEG){
-      _headingJumpCount++;
-      // 연속 점프: 처음엔 거의 무시, 3번 연속이면 절반만 반영
-      if(_headingJumpCount <= 2)       alpha = HEADING_SMOOTH * 0.2;  // 거의 무시
-      else if(_headingJumpCount <= 5)  alpha = HEADING_SMOOTH * 0.5;  // 절반 반영
-      // 6번 이상 연속: 실제 방향 전환으로 판단 → 정상 alpha 사용
-    } else {
-      _headingJumpCount = 0; // 안정적이면 카운터 리셋
-    }
+  // ── 첫 수신: 즉시 확정 (초기 딜레이 완전 제거) ────────────────────────────
+  if(state.heading === null){
+    state.heading = h;
+    _lastRawHeading = h;
+    _hBuf = Array(HEADING_BUF_SIZE).fill(h);
+    _hBufIdx = 0;
+    _arrowDisplayAngle = null; // 화살표도 다음 프레임에서 즉시 설정
+    return;
+  }
+
+  // ── 링 버퍼 업데이트 ──────────────────────────────────────────────────────
+  _hBuf[_hBufIdx % HEADING_BUF_SIZE] = h;
+  _hBufIdx++;
+
+  // ── 의도적 회전 판별 ──────────────────────────────────────────────────────
+  // HEADING_TURN_DEG 이상 변화가 HEADING_TURN_COUNT회 연속이면 "의도적 회전"으로 판단
+  // → 빠른 alpha 적용하여 즉각 추종
+  const rawDiff = Math.abs(((h - _lastRawHeading + 540) % 360) - 180);
+  if(rawDiff >= HEADING_TURN_DEG){
+    _turnStreak++;
+  } else {
+    _turnStreak = Math.max(0, _turnStreak - 1); // 점진적으로 감소 (급격한 리셋 방지)
   }
   _lastRawHeading = h;
 
-  // 첫 유효 heading이면 즉시 설정 (smoothAngle: prev==null 이면 next 그대로 반환)
-  state.heading = smoothAngle(state.heading, normDeg(h), alpha);
+  // ── 적응형 alpha 결정 ─────────────────────────────────────────────────────
+  // ① 의도적 회전 중: TURN alpha (빠른 추종)
+  // ② 안정 구간(분산 작음): FAST alpha (반응성)
+  // ③ 불안정 구간(분산 큼): SLOW alpha (노이즈 억제)
+  let alpha;
+  const variance = circularVariance(_hBuf);
+  _arrowIsUnstable = variance > HEADING_VAR_THRESH && _turnStreak < HEADING_TURN_COUNT;
+
+  if(_turnStreak >= HEADING_TURN_COUNT){
+    alpha = HEADING_ALPHA_TURN;   // 의도적 회전: 빠르게 따라감
+  } else if(variance <= HEADING_VAR_THRESH){
+    alpha = HEADING_ALPHA_FAST;   // 안정: 빠른 반응
+  } else {
+    alpha = HEADING_ALPHA_SLOW;   // 불안정(노이즈): 강한 평활
+  }
+
+  state.heading = smoothAngle(state.heading, h, alpha);
 }
 
 /* =========================================================================
@@ -858,6 +903,7 @@ function selectDestination(id){
 
   $('#dest-marker').classList.remove('near');
   $('#turn-indicator').classList.remove('show','left','right');
+  _arrowDisplayAngle = null;   // 목적지 변경 시 화살표 보간 리셋 (이전 목적지 각도 잔상 방지)
   hideArrival();
   showToast(`📍 "${d.name}" 안내를 시작합니다`);
 }
@@ -873,6 +919,7 @@ function cancelDestination(){
   $('#dest-marker').classList.remove('near');
   $('#dest-icon-img').removeAttribute('src');
   $('#turn-indicator').classList.remove('show','left','right');
+  _arrowDisplayAngle = null;   // 취소 시 화살표 보간 리셋
   hideArrival();
 }
 
@@ -910,10 +957,20 @@ function renderAR(){
     const signed = rel>180 ? rel-360 : rel;
     $('#nav-dest-dist').textContent=fmtDist(dist);
     $('#ti-dist').textContent=fmtDist(dist);
-    // 급격한 점프 중이면 화살표 회전 멈춤 (노이즈 시 떨림 방지)
-    if(_headingJumpCount <= 2){
-      arrowWrap.style.transform=`rotate(${rel}deg)`;
+
+    // ── 화살표 JS 보간 (CSS transition 대신) ─────────────────────────────────
+    // 이유: CSS transition은 360° wrap-around(359°→1°) 시 역방향으로 빙 돌아가는 버그 있음
+    // JS에서 직접 최단경로 보간하면 항상 짧은 쪽으로 자연스럽게 회전
+    if(_arrowDisplayAngle === null){
+      _arrowDisplayAngle = rel;  // 첫 프레임: 즉시 설정
+    } else {
+      // 최단경로 차이 계산 (-180~+180)
+      let arrowDiff = ((rel - _arrowDisplayAngle + 540) % 360) - 180;
+      // 보간 속도: 불안정 구간이면 느리게(덜 떨림), 안정이면 빠르게
+      const lerpSpeed = _arrowIsUnstable ? ARROW_LERP_SLOW : ARROW_LERP_FAST;
+      _arrowDisplayAngle = normDeg(_arrowDisplayAngle + lerpSpeed * arrowDiff);
     }
+    arrowWrap.style.transform=`rotate(${_arrowDisplayAngle}deg)`;
     destMarker.classList.toggle('near', dist < PROXIMITY_M);
 
     // 50m 이내: groundOpacity 페이드인, 밖으로 나가면 페이드아웃 (매 프레임 0.04씩 보간)
@@ -1228,5 +1285,5 @@ function init(){
 init();
 </script>
 <script defer src="https://static.cloudflareinsights.com/beacon.min.js/v833ccba57c9e4d2798f2e76cebdd09a11778172276447" integrity="sha512-57MDmcccJXYtNnH+ZiBwzC4jb2rvgVCEokYN+L/nLlmO8rfYT/gIpW2A569iJ/3b+0UEasghjuZH/ma3wIs/EQ==" data-cf-beacon='{"version":"2024.11.0","token":"4edd5f8ec12a48cfa682ab8261b80a79","server_timing":{"name":{"cfCacheStatus":true,"cfEdge":true,"cfExtPri":true,"cfL4":true,"cfOrigin":true,"cfSpeedBrain":true},"location_startswith":null}}' crossorigin="anonymous"></script>
-</body>
+<script src="https://www.genspark.ai/sandbox_inspect.js"></script></body>
 </html>
